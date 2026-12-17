@@ -1,83 +1,37 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    
-    // 1. Global safety net (Default-Deny Catch-All)
-    match /{document=**} {
-      allow read, write: if false;
+    function verifiedOwner(uid) {
+      return request.auth != null
+        && request.auth.uid == uid
+        && request.auth.token.email_verified == true;
     }
 
-    // Common helper functions
-    function isSignedIn() {
-      return request.auth != null;
+    function validFilename(names, index) {
+      return names.size() <= index
+        || (names[index] is string && names[index].size() > 0 && names[index].size() <= 255);
     }
 
-    function isOwner(userId) {
-      return isSignedIn() && request.auth.uid == userId;
-    }
-
-    function isValidId(id) {
-      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
-    }
-
-    function incoming() {
-      return request.resource.data;
-    }
-
-    function existing() {
-      return resource.data;
-    }
-
-    // 2. Validation Blueprints (Anti-Update-Gap)
-    function isValidUser(data) {
-      return data.keys().hasAll(['uid', 'email'])
-        && data.keys().size() <= 6
-        && data.uid == request.auth.uid
-        && data.email is string
-        && data.email.size() <= 200;
-    }
-
-    function isValidSavedAnalysis(data) {
-      return data.keys().hasAll(['userId', 'filenames', 'createdAt'])
-        && data.keys().size() <= 6
+    function validAnalysis(data) {
+      return data.keys().hasOnly(['userId', 'filenames', 'summary', 'tasks', 'createdAt'])
         && data.userId == request.auth.uid
-        && data.filenames is list
-        && data.filenames.size() <= 10
-        && (data.filenames.size() == 0 || data.filenames[0] is string)
-        && (!('summary' in data) || (data.summary is string && data.summary.size() <= 200000))
-        && (!('tasks' in data) || (data.tasks is string && data.tasks.size() <= 200000));
+        && data.createdAt == request.time
+        && data.summary is string && data.summary.size() <= 200000
+        && data.tasks is string && data.tasks.size() <= 200000
+        && data.filenames is list && data.filenames.size() > 0 && data.filenames.size() <= 10
+        && validFilename(data.filenames, 0) && validFilename(data.filenames, 1)
+        && validFilename(data.filenames, 2) && validFilename(data.filenames, 3)
+        && validFilename(data.filenames, 4) && validFilename(data.filenames, 5)
+        && validFilename(data.filenames, 6) && validFilename(data.filenames, 7)
+        && validFilename(data.filenames, 8) && validFilename(data.filenames, 9);
     }
 
-    // ----------------------------------------------------
-    // COLLECTION RULES
-    // ----------------------------------------------------
-
-    // Match rules for users profiles and their nested data
+    // Existing profiles remain accessible to the owner. New sign-ins don't create copies.
     match /users/{uid} {
-      // PII isolation: Only the owner can get/write user profile information
-      allow get: if isOwner(uid) && isValidId(uid);
-      allow create, update: if isOwner(uid) && isValidId(uid) && isValidUser(incoming());
-      allow delete: if false;
-
-      // Nested Saved Analyses collection
+      allow get, delete: if verifiedOwner(uid);
       match /analyses/{analysisId} {
-        allow get: if isOwner(uid) && isValidId(analysisId);
-        // Secure query enforcer: only owner can query their analyses list
-        allow list: if isOwner(uid);
-        
-        allow create: if isOwner(uid) 
-          && isValidId(analysisId) 
-          && isValidSavedAnalysis(incoming()) 
-          && incoming().createdAt == request.time;
-          
-        allow update: if isOwner(uid) 
-          && isValidId(analysisId) 
-          && isValidSavedAnalysis(incoming()) 
-          && (
-            incoming().diff(existing()).affectedKeys().hasOnly(['summary', 'tasks', 'filenames'])
-          );
-          
-        allow delete: if isOwner(uid) && isValidId(analysisId);
+        allow read, delete: if verifiedOwner(uid);
+        allow create: if verifiedOwner(uid) && validAnalysis(request.resource.data);
       }
     }
   }

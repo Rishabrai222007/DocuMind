@@ -24,7 +24,6 @@ import {
   ClipboardCheck,
   Copy,
   Zap,
-  ExternalLink,
   BookOpen,
   Printer,
   Download,
@@ -35,8 +34,7 @@ import {
   Bookmark,
   Trash2,
   ShieldCheck,
-  ShieldAlert,
-  SmartphoneNfc
+  ShieldAlert
 } from "lucide-react";
 import Markdown from "react-markdown";
 import { cn } from "@/src/lib/utils";
@@ -46,7 +44,8 @@ import {
   onAuthStateChanged, 
   signInWithPopup, 
   GoogleAuthProvider, 
-  signOut, 
+  signOut,
+  sendEmailVerification,
   createUserWithEmailAndPassword, 
   signInWithEmailAndPassword, 
   User as FirebaseUser 
@@ -58,9 +57,12 @@ import {
   getDocs, 
   deleteDoc, 
   query, 
-  orderBy 
+  orderBy,
+  serverTimestamp,
+  Timestamp,
 } from "firebase/firestore";
-import { auth, db, handleFirestoreError, OperationType, testConnection } from "./firebase";
+import { auth, db } from "./firebase";
+import { FILE_TYPES, LANGUAGES, MAX_BYTES, MAX_FILES, MAX_QUESTION_LENGTH, TONES } from "./documentOptions";
 
 interface Message {
   role: 'user' | 'assistant';
@@ -72,13 +74,23 @@ interface SavedAnalysis {
   filenames: string[];
   summary: string;
   tasks?: string;
-  createdAt: string;
+  createdAt: string | Timestamp;
 }
 
-const LANGUAGES = ["English", "Spanish", "French", "German", "Chinese", "Hindi", "Japanese"];
-const TONES = ["Professional", "Simple/ELI5", "Concise", "Bullet Points", "Critical Analysis"];
-
 export default function App() {
+  const [user, setUser] = useState<FirebaseUser | null>(null);
+  useEffect(() => {
+    if (auth) return onAuthStateChanged(auth, current => setUser(current?.emailVerified ? current : null));
+  }, []);
+
+  if (!auth || !db) {
+    return <p role="alert" className="p-8">DocuMind needs Firebase configuration before sign-in is available.</p>;
+  }
+  // A session change discards files, results and pending state updates from the previous account.
+  return <Workspace key={user?.uid ?? "signed-out"} currentUser={user} />;
+}
+
+function Workspace({ currentUser }: { currentUser: FirebaseUser | null }) {
   const [files, setFiles] = useState<File[]>([]);
   const [isProcessing, setIsProcessing] = useState(false);
   const [isSynthesizing, setIsSynthesizing] = useState(false);
@@ -92,18 +104,13 @@ export default function App() {
   const [copied, setCopied] = useState(false);
   const [isExtractingAction, setIsExtractingAction] = useState(false);
 
-  // Auth, Library & OTP states
   const [showAuthModal, setShowAuthModal] = useState(false);
-  const [authMode, setAuthMode] = useState<'login' | 'signup' | 'otp'>('login');
+  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
   const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
-  const [otpInput, setOtpInput] = useState('');
-  const [generatedOtp, setGeneratedOtp] = useState('');
-  const [currentUser, setCurrentUser] = useState<FirebaseUser | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
-  const [demoOtpSent, setDemoOtpSent] = useState<string | null>(null);
-  const [etherealMailUrl, setEtherealMailUrl] = useState<string | null>(null);
+  const [verificationSent, setVerificationSent] = useState(false);
   
   const [savedAnalyses, setSavedAnalyses] = useState<SavedAnalysis[]>([]);
   const [showLibrary, setShowLibrary] = useState(false);
@@ -112,33 +119,9 @@ export default function App() {
   const chatEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Initialize and register auth observer
   useEffect(() => {
-    testConnection();
-    
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      setCurrentUser(user);
-      if (user) {
-        const userRef = doc(db, "users", user.uid);
-        try {
-          await setDoc(userRef, {
-            uid: user.uid,
-            email: user.email || "",
-            displayName: user.displayName || user.email?.split('@')[0] || "User",
-            photoURL: user.photoURL || "",
-            createdAt: new Date().toISOString()
-          }, { merge: true });
-          
-          fetchSavedAnalyses(user.uid);
-        } catch (err) {
-          console.error("Error setting up user profile in Firestore:", err);
-        }
-      } else {
-        setSavedAnalyses([]);
-      }
-    });
-    return () => unsubscribe();
-  }, []);
+    if (currentUser) void fetchSavedAnalyses(currentUser.uid);
+  }, [currentUser]);
 
   const fetchSavedAnalyses = async (uid: string) => {
     const path = `users/${uid}/analyses`;
@@ -146,19 +129,20 @@ export default function App() {
       const q = query(collection(db, path), orderBy("createdAt", "desc"));
       const querySnapshot = await getDocs(q);
       const list: SavedAnalysis[] = [];
-      querySnapshot.forEach((doc) => {
-        list.push({
-          id: doc.id,
-          ...doc.data()
-        } as SavedAnalysis);
+      querySnapshot.forEach(snapshot => {
+        const data = snapshot.data();
+        if (Array.isArray(data.filenames) && data.filenames.every(name => typeof name === "string")
+            && typeof data.summary === "string") {
+          list.push({
+            id: snapshot.id, filenames: data.filenames, summary: data.summary,
+            tasks: typeof data.tasks === "string" ? data.tasks : "",
+            createdAt: data.createdAt,
+          });
+        }
       });
       setSavedAnalyses(list);
-    } catch (error) {
-      try {
-        handleFirestoreError(error, OperationType.LIST, path);
-      } catch (e: any) {
-        console.error("Firestore loading failure:", e.message);
-      }
+    } catch {
+      setError("Could not load the library. Please try again.");
     }
   };
 
@@ -177,21 +161,17 @@ export default function App() {
     try {
       const data = {
         userId: currentUser.uid,
-        filenames: fNames.length > 0 ? fNames : ["Uploaded Context Document"],
-        summary: summary || "",
-        tasks: chatMessages.find(m => m.content.includes("Action Items"))?.content || "",
-        createdAt: new Date().toISOString()
+        filenames: fNames,
+        summary,
+        tasks: chatMessages.find(m => m.role === "assistant" && m.content.startsWith("### 📋 Action Items Extracted"))?.content || "",
+        createdAt: serverTimestamp(),
       };
-      
+
       await setDoc(doc(db, path, analysisId), data);
       await fetchSavedAnalyses(currentUser.uid);
-      alert("Analysis successfully archived to your cloud library!");
-    } catch (error) {
-      try {
-        handleFirestoreError(error, OperationType.CREATE, `${path}/${analysisId}`);
-      } catch (e: any) {
-        alert("Archiving failed: " + e.message);
-      }
+      alert("Analysis saved to your cloud library.");
+    } catch {
+      alert("Could not save the analysis. Please try again.");
     } finally {
       setIsSavingAnalysis(false);
     }
@@ -199,27 +179,18 @@ export default function App() {
 
   const deleteSavedAnalysis = async (analysisId: string) => {
     if (!currentUser) return;
-    const path = `users/${currentUser.uid}/analyses/${analysisId}`;
     try {
       await deleteDoc(doc(db, "users", currentUser.uid, "analyses", analysisId));
       setSavedAnalyses(prev => prev.filter(item => item.id !== analysisId));
-    } catch (error) {
-      try {
-        handleFirestoreError(error, OperationType.DELETE, path);
-      } catch (e: any) {
-        alert("Deletion failed: " + e.message);
-      }
+    } catch {
+      alert("Could not delete this analysis. Please try again.");
     }
   };
-
   const loadSavedAnalysis = (item: SavedAnalysis) => {
-    const simFiles = item.filenames.map(name => {
-      return new File([""], name, { type: name.endsWith(".pdf") ? "application/pdf" : "image/jpeg" });
-    });
-    setFiles(simFiles);
+    setFiles([]);
     setSummary(item.summary);
     const initialMsgs: Message[] = [
-      { role: 'assistant', content: "Loaded analysis archive from your secure cloud storage! You can read the summary or ask context-aware questions below." }
+      { role: 'assistant', content: "Only the saved analysis is available. Start a new upload to ask questions about the original files." }
     ];
     if (item.tasks) {
       initialMsgs.push({ role: 'assistant', content: item.tasks });
@@ -228,119 +199,54 @@ export default function App() {
     setShowLibrary(false);
   };
 
+  const closeAuth = () => {
+    setShowAuthModal(false);
+    setPasswordInput("");
+    setEmailInput("");
+    setAuthError(null);
+    setVerificationSent(false);
+    setAuthMode("login");
+  };
+
   const handleGoogleSignIn = async () => {
     setAuthLoading(true);
     setAuthError(null);
-    const provider = new GoogleAuthProvider();
     try {
-      await signInWithPopup(auth, provider);
-      setShowAuthModal(false);
-    } catch (err: any) {
-      setAuthError(err.message);
+      const { user } = await signInWithPopup(auth, new GoogleAuthProvider());
+      if (!user.emailVerified) {
+        await signOut(auth);
+        setAuthError("Please use a Google account with a verified email.");
+      }
+    } catch {
+      setAuthError("Google sign-in failed. Please try again.");
     } finally {
       setAuthLoading(false);
     }
   };
 
-  const handleEmailSignUpInitiate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!emailInput || !passwordInput) {
-      setAuthError("Please fill in all blanks.");
-      return;
-    }
-    if (passwordInput.length < 6) {
-      setAuthError("Password must be at least 6 characters.");
-      return;
-    }
+  const handleEmail = async (event: React.FormEvent) => {
+    event.preventDefault();
     setAuthLoading(true);
     setAuthError(null);
-    setEtherealMailUrl(null);
-    setDemoOtpSent(null);
-    
+    setVerificationSent(false);
+    const signIn = authMode === "signup" ? createUserWithEmailAndPassword : signInWithEmailAndPassword;
     try {
-      const response = await fetch("/api/send-otp", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: emailInput })
-      });
-      
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || "Failed to initiate email verification flow.");
+      const { user } = await signIn(auth, emailInput.trim(), passwordInput);
+      if (!user.emailVerified) {
+        setAuthMode("login");
+        try {
+          await sendEmailVerification(user);
+          setVerificationSent(true);
+        } catch {
+          setAuthError("Could not send the verification link. Sign in again later to retry.");
+        } finally {
+          await signOut(auth);
+        }
       }
-      
-      if (data.isEthereal && data.etherealUrl) {
-        setEtherealMailUrl(data.etherealUrl);
-      }
-      
-      if (data.simulationCode) {
-        setDemoOtpSent(data.simulationCode);
-      }
-      
-      setAuthMode('otp');
-    } catch (err: any) {
-      setAuthError(err.message || "An unexpected error occurred while dispatching verification email.");
+    } catch {
+      setAuthError("Check your email and password, or try again later.");
     } finally {
-      setAuthLoading(false);
-    }
-  };
-
-  const handleEmailSignUpVerify = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!otpInput) {
-      setAuthError("Please enter the 6-digit verification code.");
-      return;
-    }
-    
-    setAuthLoading(true);
-    setAuthError(null);
-    
-    try {
-      const response = await fetch("/api/verify-otp", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: emailInput, otp: otpInput })
-      });
-      
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || "Verification failed. Please double-check your code.");
-      }
-      
-      await createUserWithEmailAndPassword(auth, emailInput, passwordInput);
-      setShowAuthModal(false);
-      setEmailInput('');
-      setPasswordInput('');
-      setOtpInput('');
-      setEtherealMailUrl(null);
-      setDemoOtpSent(null);
-    } catch (err: any) {
-      setAuthError(err.message);
-    } finally {
-      setAuthLoading(false);
-    }
-  };
-
-  const handleEmailSignIn = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!emailInput || !passwordInput) {
-      setAuthError("Please fill in all fields.");
-      return;
-    }
-    setAuthLoading(true);
-    setAuthError(null);
-    try {
-      await signInWithEmailAndPassword(auth, emailInput, passwordInput);
-      setShowAuthModal(false);
-      setEmailInput('');
-      setPasswordInput('');
-    } catch (err: any) {
-      if (err.code === 'auth/user-not-found' || err.code === 'auth/wrong-password' || err.code === 'auth/invalid-credential') {
-        setAuthError("Invalid email or password. Verify your credentials.");
-      } else {
-        setAuthError(err.message);
-      }
-    } finally {
+      setPasswordInput("");
       setAuthLoading(false);
     }
   };
@@ -348,10 +254,25 @@ export default function App() {
   const handleSignOut = async () => {
     try {
       await signOut(auth);
-      reset();
-    } catch (err) {
-      console.error("Sign-out failure:", err);
+    } catch {
+      alert("Sign-out failed. Please try again.");
     }
+  };
+
+  const postDocuments = async (endpoint: string, body: FormData) => {
+    if (!currentUser || auth.currentUser?.uid !== currentUser.uid) {
+      throw new Error("Please sign in again.");
+    }
+    const token = await currentUser.getIdToken();
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+      redirect: "error",
+      body,
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Could not process documents.");
+    return data;
   };
 
   useEffect(() => {
@@ -362,17 +283,16 @@ export default function App() {
     const totalSize = [...files, ...newFiles].reduce((acc, f) => acc + f.size, 0);
     const totalCount = files.length + newFiles.length;
 
-    if (totalCount > 10) {
+    if (totalCount > MAX_FILES) {
       setError("Maximum 10 files allowed.");
       return false;
     }
-    if (totalSize > 100 * 1024 * 1024) {
-      setError("Total size exceeds 100MB.");
+    if (totalSize > MAX_BYTES) {
+      setError("Total size exceeds 25 MiB.");
       return false;
     }
 
-    const validTypes = ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'];
-    const invalidFiles = newFiles.filter(f => !validTypes.includes(f.type));
+    const invalidFiles = newFiles.filter(f => !FILE_TYPES.includes(f.type) || !f.size);
     if (invalidFiles.length > 0) {
       setError("Only PDF, JPEG, PNG, and WebP files are supported.");
       return false;
@@ -403,6 +323,10 @@ export default function App() {
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
+    if (!currentUser) {
+      setShowAuthModal(true);
+      return;
+    }
     if (e.dataTransfer.files) {
       const droppedFiles = Array.from(e.dataTransfer.files);
       if (validateFiles(droppedFiles)) {
@@ -426,13 +350,7 @@ export default function App() {
     formData.append("tone", selectedTone);
 
     try {
-      const response = await fetch("/api/process-document", {
-        method: "POST",
-        body: formData,
-      });
-
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "Failed to process files");
+      const data = await postDocuments("/api/process-document", formData);
 
       setSummary(data.result);
       setChatMessages([
@@ -455,13 +373,7 @@ export default function App() {
     formData.append("language", selectedLanguage);
 
     try {
-      const response = await fetch("/api/synthesize-book", {
-        method: "POST",
-        body: formData,
-      });
-
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "Synthesis failed");
+      const data = await postDocuments("/api/synthesize-book", formData);
 
       setSummary(data.result);
       setChatMessages(prev => [
@@ -483,12 +395,7 @@ export default function App() {
     files.forEach(f => formData.append("files", f));
 
     try {
-      const response = await fetch("/api/extract-actions", {
-        method: "POST",
-        body: formData,
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error);
+      const data = await postDocuments("/api/extract-actions", formData);
       
       setChatMessages(prev => [...prev, { role: 'assistant', content: `### 📋 Action Items Extracted\n\n${data.result}` }]);
     } catch (err: any) {
@@ -514,13 +421,7 @@ export default function App() {
     formData.append("tone", selectedTone);
 
     try {
-      const response = await fetch("/api/chat", {
-        method: "POST",
-        body: formData,
-      });
-
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "Failed to get response");
+      const data = await postDocuments("/api/chat", formData);
 
       setChatMessages(prev => [...prev, { role: 'assistant', content: data.result }]);
     } catch (err: any) {
@@ -541,6 +442,7 @@ export default function App() {
     setFiles([]);
     setSummary(null);
     setChatMessages([]);
+    setInputValue("");
     setError(null);
   };
 
@@ -584,7 +486,6 @@ export default function App() {
             </div>
             <div className="flex flex-col -space-y-0.5 sm:-space-y-1">
               <span className="font-extrabold text-xl sm:text-2xl tracking-tighter font-display">DocuMind</span>
-              <span className="text-[9px] sm:text-[10px] font-black text-orange-600 uppercase tracking-[0.2em] opacity-80 leading-none sm:block">By Rishab Rai</span>
             </div>
           </div>
           
@@ -614,11 +515,7 @@ export default function App() {
             {currentUser ? (
               <div className="flex items-center gap-2.5 bg-gray-50 border border-gray-200 p-1 pr-3 sm:pr-4 rounded-full pl-1.5 shadow-sm">
                 <div className="w-8 h-8 rounded-full bg-orange-600 text-white flex items-center justify-center font-black text-xs shadow-md overflow-hidden relative group">
-                  {currentUser.photoURL ? (
-                    <img src={currentUser.photoURL} alt="Profile" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
-                  ) : (
-                    <span>{(currentUser.displayName || currentUser.email || "U").charAt(0).toUpperCase()}</span>
-                  )}
+                  <span>{(currentUser.displayName || currentUser.email || "U").charAt(0).toUpperCase()}</span>
                 </div>
                 <div className="hidden sm:flex flex-col -space-y-0.5 max-w-[120px]">
                   <span className="text-[10px] font-black text-gray-900 truncate">
@@ -649,7 +546,7 @@ export default function App() {
               id="security-badge"
             >
               <ShieldCheck size={14} className="text-emerald-500" />
-              <span>SECURE GATEWAY</span>
+              <span>{currentUser ? "EMAIL VERIFIED" : "SIGN-IN REQUIRED"}</span>
             </div>
             
             {files.length > 0 && (
@@ -701,7 +598,7 @@ export default function App() {
                   className="text-base sm:text-xl text-gray-500 font-medium max-w-xl mx-auto leading-relaxed px-4"
                   id="hero-subtitle"
                 >
-                  Upload documents to get instant summaries, key insights, and interact with your content effortlessly.
+                  Sign in to analyze files with Google Gemini. Each request sends the selected files and your question to Gemini. Only upload content you have permission to share.
                 </motion.p>
               </div>
             </div>
@@ -778,7 +675,7 @@ export default function App() {
               onDragOver={handleDragOver}
               onDragLeave={handleDragLeave}
               onDrop={handleDrop}
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => currentUser ? fileInputRef.current?.click() : setShowAuthModal(true)}
               id="drop-zone"
             >
               <input 
@@ -845,7 +742,7 @@ export default function App() {
                         Drop documents <br className="hidden sm:block" /> to unlock insights
                       </p>
                       <p className="text-gray-500 font-medium text-sm sm:text-lg">
-                        Upload up to 10 files (PDF, PNG, JPG, WebP)
+                        Up to 10 files (PDF, PNG, JPG, WebP), 25 MiB total
                       </p>
                     </>
                   )}
@@ -933,9 +830,9 @@ export default function App() {
                   <div className="flex items-center gap-2">
                     <button 
                       onClick={saveCurrentAnalysis}
-                      disabled={isSavingAnalysis}
+                      disabled={isSavingAnalysis || files.length === 0}
                       className="p-3 sm:p-4 bg-white hover:bg-orange-50 rounded-2xl transition-all text-gray-400 hover:text-orange-600 border border-gray-100 active:scale-95 shadow-sm flex items-center justify-center disabled:opacity-50"
-                      title="Save to Library"
+                      title="Save filenames, summary and extracted tasks to your Firebase library"
                     >
                       {isSavingAnalysis ? (
                         <Loader2 size={20} className="animate-spin text-orange-600" />
@@ -969,7 +866,7 @@ export default function App() {
                 
                 <div className="flex-1 overflow-y-auto p-6 sm:p-10 scrollbar-hide">
                   <div className="markdown-body">
-                    <Markdown>{summary}</Markdown>
+                    <Markdown skipHtml disallowedElements={["img", "a"]} unwrapDisallowed>{summary}</Markdown>
                   </div>
                 </div>
 
@@ -977,7 +874,7 @@ export default function App() {
                     <div className="grid grid-cols-2 gap-4">
                       <button 
                         onClick={extractActionItems}
-                        disabled={isExtractingAction}
+                        disabled={isExtractingAction || files.length === 0}
                         className="flex items-center justify-center gap-2 bg-white text-gray-950 font-black py-4 px-4 sm:px-6 rounded-2xl border border-gray-200 hover:border-orange-500/30 hover:text-orange-600 transition-all text-xs sm:text-sm shadow-sm active:scale-95 disabled:opacity-50 group uppercase tracking-widest"
                       >
                         {isExtractingAction ? <Loader2 size={18} className="animate-spin" /> : <Zap size={18} className="text-orange-500 group-hover:animate-bounce" />}
@@ -993,7 +890,7 @@ export default function App() {
                     </div>
                     <button 
                       onClick={synthesizeBook}
-                      disabled={isSynthesizing}
+                      disabled={isSynthesizing || files.length === 0}
                       className="w-full flex items-center justify-center gap-3 bg-gray-950 text-white font-black py-4 px-6 rounded-2xl hover:bg-black transition-all text-xs sm:text-sm shadow-xl active:scale-95 disabled:opacity-50 uppercase tracking-widest"
                     >
                       {isSynthesizing ? <Loader2 size={18} className="animate-spin" /> : <BookOpen size={18} className="text-orange-400" />}
@@ -1053,7 +950,7 @@ export default function App() {
                             : "bg-gray-50 text-gray-800 rounded-tl-none border-gray-100"
                         )}>
                           <div className="markdown-body text-sm sm:text-lg">
-                            <Markdown>{msg.content}</Markdown>
+                            <Markdown skipHtml disallowedElements={["img", "a"]} unwrapDisallowed>{msg.content}</Markdown>
                           </div>
                         </div>
                       </motion.div>
@@ -1090,14 +987,16 @@ export default function App() {
                     <input
                       type="text"
                       className="flex-1 bg-transparent px-6 sm:px-8 py-5 outline-none text-gray-900 placeholder:text-gray-400 text-sm sm:text-lg font-bold"
-                      placeholder={`Ask me anything in ${selectedLanguage}...`}
+                      maxLength={MAX_QUESTION_LENGTH}
+                      disabled={files.length === 0}
+                      placeholder={files.length ? `Ask me anything in ${selectedLanguage}...` : "Upload the originals to ask questions"}
                       value={inputValue}
                       onChange={(e) => setInputValue(e.target.value)}
                       id="chat-input"
                     />
                     <button
                       type="submit"
-                      disabled={!inputValue.trim() || isProcessing}
+                      disabled={!files.length || !inputValue.trim() || isProcessing}
                       className="bg-orange-600 text-white w-14 h-14 sm:w-20 sm:h-20 rounded-[1.5rem] sm:rounded-[2rem] hover:bg-orange-700 disabled:bg-gray-200 disabled:text-gray-400 transition-all flex items-center justify-center shadow-2xl shadow-orange-200 active:scale-90 group"
                       id="send-btn"
                     >
@@ -1145,7 +1044,7 @@ export default function App() {
                 <div className="space-y-2">
                   <p className="text-gray-400 text-[10px] font-black tracking-[0.3em] uppercase flex items-center gap-3 justify-center md:justify-start">
                     <CheckCircle2 size={12} className="text-orange-500" />
-                    Enterprise Intelligence • Privacy Safe
+                    Documents processed by Google Gemini
                   </p>
                   <p className="text-[10px] text-gray-300 font-bold max-w-xs leading-relaxed uppercase tracking-widest hidden md:block">
                     Full-stack document intelligence platform developed as a showcase for AI-powered productivity.
@@ -1157,8 +1056,8 @@ export default function App() {
                 className="flex flex-col sm:flex-row items-center gap-6 bg-[#FAFAF9] border border-gray-200 px-10 py-6 sm:py-8 rounded-[3rem] shadow-xl shadow-gray-200/10"
               >
                 <div className="flex flex-col text-center sm:text-right space-y-0.5">
-                  <span className="text-[11px] font-black text-gray-400 uppercase tracking-[0.2em]">Cloud Security Integrity</span>
-                  <span className="text-2xl font-black text-gray-900 font-display">Zero-Knowledge Storage</span>
+                  <span className="text-[11px] font-black text-gray-400 uppercase tracking-[0.2em]">Optional cloud library</span>
+                  <span className="text-lg font-black text-gray-900 font-display">Saves filenames, summaries and tasks</span>
                 </div>
                 <div className="w-16 h-16 rounded-[1.5rem] bg-white border border-gray-200 flex items-center justify-center shadow-lg text-emerald-600">
                   <ShieldCheck size={32} className="text-emerald-500 animate-pulse" />
@@ -1171,7 +1070,7 @@ export default function App() {
                   {[1,2,3,4,5].map(i => <div key={i} className="w-1.5 h-1.5 bg-orange-200 rounded-full animate-pulse" style={{ animationDelay: `${i * 0.2}s` }}></div>)}
               </div>
               <p className="text-[11px] font-black text-gray-300 uppercase tracking-[0.5em]">
-                Verified Deployment • Asia-Southeast Production Cluster • 2026
+                DocuMind • Document analysis
               </p>
             </div>
           </div>
@@ -1230,7 +1129,7 @@ export default function App() {
                       <div className="space-y-2">
                         <div className="flex items-start justify-between gap-4">
                           <div className="font-black text-xs text-gray-400 uppercase tracking-widest">
-                            {new Date(item.createdAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}
+                            {(item.createdAt instanceof Timestamp ? item.createdAt.toDate() : new Date(item.createdAt)).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}
                           </div>
                           
                           <button 
@@ -1285,16 +1184,15 @@ export default function App() {
                 <h3 className="font-black text-xl sm:text-2xl text-gray-900 font-display uppercase tracking-tight leading-none">
                   {authMode === 'login' && "Sign In"}
                   {authMode === 'signup' && "Create Account"}
-                  {authMode === 'otp' && "Verify OTP"}
                 </h3>
                 <p className="text-xs text-gray-400 font-medium font-sans mt-1">
                   {authMode === 'login' && "Access your personalized document library"}
-                  {authMode === 'signup' && "Create a free lifetime secure portfolio"}
-                  {authMode === 'otp' && "We've sent an authentication verification code."}
+                  {authMode === 'signup' && "Verify your email to analyze and save documents."}
                 </p>
               </div>
               <button 
-                onClick={() => { setShowAuthModal(false); setAuthError(null); setDemoOtpSent(null); }}
+                disabled={authLoading}
+                onClick={closeAuth}
                 className="p-2 hover:bg-gray-100 rounded-xl text-gray-400 hover:text-gray-600 outline-none"
               >
                 <X size={18} strokeWidth={3} />
@@ -1308,61 +1206,13 @@ export default function App() {
               </div>
             )}
 
-            {/* Demo / Sandbox / SMTP OTP Status Info */}
-            {authMode === 'otp' && (
-              <div className="bg-orange-50 text-orange-950 text-xs p-5 rounded-2xl border border-orange-100 font-semibold leading-relaxed space-y-3 font-sans shadow-inner">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <SmartphoneNfc size={18} className="text-orange-500 animate-pulse" />
-                    <span className="uppercase tracking-widest font-extrabold text-[10px] text-orange-600 font-display">SMTP OTP System</span>
-                  </div>
-                  <span className="text-[10px] bg-orange-100 px-2.5 py-0.5 rounded-full font-black text-orange-700 font-mono">STATUS: DISPATCHED</span>
-                </div>
-                
-                <p className="font-medium text-gray-700">
-                  We've successfully dispatched a secure, server-generated 6-digit one-time PIN (OTP) code to:
-                  <strong className="block mt-1 font-bold text-gray-900 break-all">{emailInput}</strong>
-                </p>
-
-                {etherealMailUrl && (
-                  <div className="space-y-2.5 pt-2">
-                    <p className="text-gray-500 text-[11px] leading-normal font-normal">
-                      Since this is a sandboxed evaluation build, the email was processed securely on our mock SMTP server. You can instantly view the delivered email layout and retrieve your OTP code here:
-                    </p>
-                    <a 
-                      href={etherealMailUrl} 
-                      target="_blank" 
-                      rel="noopener noreferrer"
-                      className="inline-flex w-full items-center justify-center gap-2 bg-orange-600 hover:bg-orange-700 text-white font-black py-3 px-4 rounded-xl text-xs uppercase tracking-wide transition-all shadow-md active:scale-95 text-center cursor-pointer"
-                    >
-                      <span>📥 Open Ethereal Sandbox Inbox</span>
-                      <ExternalLink size={12} strokeWidth={3} />
-                    </a>
-                  </div>
-                )}
-
-                {demoOtpSent && (
-                  <div className="space-y-2 pt-1 border-t border-orange-200/50">
-                    <p className="text-gray-500 text-[11px] leading-normal font-normal">
-                      (Simulated delivery code was stored due to SMTP network rate-limiting):
-                    </p>
-                    <div className="bg-white p-2.5 rounded-lg text-center font-black text-lg tracking-[0.4em] text-orange-600 border border-orange-200 shadow-sm selection:bg-orange-100 font-mono">
-                      {demoOtpSent}
-                    </div>
-                  </div>
-                )}
-                
-                {!etherealMailUrl && !demoOtpSent && (
-                  <p className="text-[11px] text-orange-850 italic font-medium pt-1">
-                    Allow up to 1-2 minutes for SMTP route delivery. If you are using custom SMTP credentials, please check your inbox (including your spam/junk folder).
-                  </p>
-                )}
-              </div>
+            {verificationSent && (
+              <p role="status" className="text-sm text-green-800">
+                Check your inbox and follow the verification link. Then sign in again.
+              </p>
             )}
 
-            {/* Forms */}
-            {authMode === 'login' && (
-              <form onSubmit={handleEmailSignIn} className="space-y-4">
+              <form onSubmit={handleEmail} className="space-y-4">
                 <div className="space-y-1.5">
                   <label className="text-[10px] font-black text-gray-400 uppercase tracking-wider">Email Address</label>
                   <input 
@@ -1379,42 +1229,9 @@ export default function App() {
                   <input 
                     type="password" 
                     required
-                    placeholder="••••••••"
-                    value={passwordInput}
-                    onChange={(e) => setPasswordInput(e.target.value)}
-                    className="w-full px-4 py-3 rounded-xl bg-gray-50 border border-gray-200 font-bold text-gray-900 placeholder:text-gray-400 text-sm focus:border-orange-500 focus:bg-white outline-none"
-                  />
-                </div>
-                <button 
-                  type="submit"
-                  disabled={authLoading}
-                  className="w-full bg-orange-600 text-white py-3.5 rounded-xl font-black text-sm uppercase tracking-wider hover:bg-orange-700 transition-all disabled:opacity-50 active:scale-95 shadow-md flex items-center justify-center gap-2"
-                >
-                  {authLoading ? <Loader2 size={16} className="animate-spin" /> : <LogIn size={16} />}
-                  Sign In with Email
-                </button>
-              </form>
-            )}
-
-            {authMode === 'signup' && (
-              <form onSubmit={handleEmailSignUpInitiate} className="space-y-4">
-                <div className="space-y-1.5">
-                  <label className="text-[10px] font-black text-gray-400 uppercase tracking-wider">Email Address</label>
-                  <input 
-                    type="email" 
-                    required
-                    placeholder="name@example.com"
-                    value={emailInput}
-                    onChange={(e) => setEmailInput(e.target.value)}
-                    className="w-full px-4 py-3 rounded-xl bg-gray-50 border border-gray-200 font-bold text-gray-900 placeholder:text-gray-400 text-sm focus:border-orange-500 focus:bg-white outline-none"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <label className="text-[10px] font-black text-gray-400 uppercase tracking-wider">Password (6+ chars)</label>
-                  <input 
-                    type="password" 
-                    required
-                    placeholder="••••••••"
+                    minLength={6}
+                    autoComplete={authMode === "signup" ? "new-password" : "current-password"}
+                    placeholder={authMode === "signup" ? "6 or more characters" : "Password"}
                     value={passwordInput}
                     onChange={(e) => setPasswordInput(e.target.value)}
                     className="w-full px-4 py-3 rounded-xl bg-gray-50 border border-gray-200 font-bold text-gray-900 placeholder:text-gray-400 text-sm focus:border-orange-500 focus:bg-white outline-none"
@@ -1426,45 +1243,9 @@ export default function App() {
                   className="w-full bg-orange-600 text-white py-3.5 rounded-xl font-black text-sm uppercase tracking-wider hover:bg-orange-700 transition-all disabled:opacity-50 active:scale-95 shadow-md flex items-center justify-center gap-2"
                 >
                   {authLoading ? <Loader2 size={16} className="animate-spin" /> : <Mail size={16} />}
-                  Get Verification OTP
+                  {authMode === "login" ? "Sign In with Email" : "Create Account & Send Link"}
                 </button>
               </form>
-            )}
-
-            {authMode === 'otp' && (
-              <form onSubmit={handleEmailSignUpVerify} className="space-y-4">
-                <div className="space-y-1.5">
-                  <label className="text-[10px] font-black text-gray-400 uppercase tracking-wider">Enter 6-Digit Verification Code</label>
-                  <input 
-                    type="text" 
-                    required
-                    maxLength={6}
-                    placeholder="000000"
-                    value={otpInput}
-                    onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, ''))}
-                    className="w-full px-4 py-4 rounded-xl bg-gray-50 border border-gray-200 text-center font-black tracking-[0.5em] text-lg text-gray-900 placeholder:text-gray-300 focus:border-orange-500 focus:bg-white outline-none"
-                  />
-                </div>
-                <button 
-                  type="submit"
-                  disabled={authLoading || otpInput.length < 6}
-                  className="w-full bg-gray-950 text-white py-3.5 rounded-xl font-black text-sm uppercase tracking-wider hover:bg-black transition-all disabled:opacity-50 active:scale-95 shadow-md flex items-center justify-center gap-2"
-                >
-                  {authLoading ? <Loader2 size={16} className="animate-spin" /> : <ShieldCheck size={16} />}
-                  Verify & Create Account
-                </button>
-                <button 
-                  type="button"
-                  onClick={() => { setAuthMode('signup'); setDemoOtpSent(null); setOtpInput(''); }}
-                  className="w-full text-center text-xs text-gray-400 hover:text-gray-600 font-bold uppercase tracking-wider font-sans"
-                >
-                  Back to Sign Up
-                </button>
-              </form>
-            )}
-
-            {/* OAuth and switch link */}
-            {authMode !== 'otp' && (
               <div className="space-y-4">
                 <div className="relative">
                   <div className="absolute inset-0 flex items-center"><div className="w-full border-t border-gray-200"></div></div>
@@ -1485,27 +1266,23 @@ export default function App() {
                   Continue with Google
                 </button>
               </div>
-            )}
-
-            {authMode !== 'otp' && (
               <div className="text-center text-xs">
                 {authMode === 'login' ? (
                   <p className="text-gray-400 font-medium">
                     Don't have an email login yet?{" "}
-                    <button onClick={() => { setAuthMode('signup'); setAuthError(null); }} className="text-orange-600 hover:text-orange-700 font-extra-bold underline uppercase tracking-wider text-[10px]">
+                    <button disabled={authLoading} onClick={() => { setAuthMode('signup'); setPasswordInput(""); setAuthError(null); setVerificationSent(false); }} className="text-orange-600 hover:text-orange-700 font-extra-bold underline uppercase tracking-wider text-[10px]">
                       Create Account
                     </button>
                   </p>
                 ) : (
                   <p className="text-gray-400 font-medium">
                     Already registered using email?{" "}
-                    <button onClick={() => { setAuthMode('login'); setAuthError(null); }} className="text-orange-600 hover:text-orange-700 font-extra-bold underline uppercase tracking-wider text-[10px]">
+                    <button disabled={authLoading} onClick={() => { setAuthMode('login'); setPasswordInput(""); setAuthError(null); }} className="text-orange-600 hover:text-orange-700 font-extra-bold underline uppercase tracking-wider text-[10px]">
                       Sign In
                     </button>
                   </p>
                 )}
               </div>
-            )}
           </div>
         </div>
       )}
