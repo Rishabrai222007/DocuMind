@@ -13,7 +13,13 @@ DocuMind uses Google Gemini to summarize documents, answer questions, extract ta
 
 ## Deployment
 
-Set the Firebase web settings before running `npm run build`. At runtime, supply the matching `VITE_FIREBASE_PROJECT_ID` and the server-only `GEMINI_API_KEY`. Start the Node service with `npm start` behind HTTPS. The default port is 3000 and can be changed with `PORT`. Only `dist/client` contains public files. Keep `dist/server.js` private.
+Use a Node.js host with HTTPS. Static hosting alone cannot run the authenticated API.
+
+1. Build from source with `npm ci --ignore-scripts` and `npm run build`. The build requires no credentials. Skip this step if you already have the compiled deployment ZIP.
+2. Deploy only `build/server.js`, `dist/`, `package.json` and `package-lock.json`. Keep the server bundle private. Exclude `.git`, environment files, credential files and source maps. For a prebuilt deployment, install dependencies with `npm ci --omit=dev --ignore-scripts`.
+3. In your host's runtime settings, set `NODE_ENV=production`, `GEMINI_API_KEY`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_APP_ID` and optionally `VITE_FIREBASE_DATABASE_ID`. Production reads these from the environment. Only the five public Firebase settings are sent to the browser. Never use a service account or Gemini key as a Firebase web setting.
+4. Check the Firebase web key’s API restrictions, authorize the deployed domain in Firebase Authentication and publish `firestore.rules` for the correct database. If any historical key was used for Gemini, rotate it before launch.
+5. Start with `npm start`. The default port is 3000 and can be changed with `PORT`. Only the contents of `dist/` are public assets.
 
 The server verifies Firebase ID tokens before accepting document uploads. It limits each verified account to 10 requests per minute and allows three uploads or model calls in progress per instance. Configure shared rate limits at the gateway for multi-instance deployments.
 

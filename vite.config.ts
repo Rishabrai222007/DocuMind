@@ -5,7 +5,10 @@ import {defineConfig} from 'vite';
 
 export default defineConfig({
     plugins: [react(), tailwindcss()],
-    build: {outDir: 'dist/client'},
+    // Browser configuration comes only from the server's explicit Firebase allowlist.
+    envPrefix: [],
+    publicDir: false,
+    build: {outDir: 'dist', sourcemap: false},
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

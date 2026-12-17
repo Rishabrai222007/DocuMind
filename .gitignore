@@ -17,3 +17,15 @@ firebase-applet-config.json
 .firebase/
 .dev.vars*
 .wrangler/
+.npmrc
+.envrc
+.vercel/
+secrets/
+credentials*.json
+client_secret*.json
+application_default_credentials.json
+*.jks
+*.keystore
+*.bak
+*.sql
+*.sqlite*

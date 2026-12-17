@@ -80,12 +80,9 @@ interface SavedAnalysis {
 export default function App() {
   const [user, setUser] = useState<FirebaseUser | null>(null);
   useEffect(() => {
-    if (auth) return onAuthStateChanged(auth, current => setUser(current?.emailVerified ? current : null));
+    return onAuthStateChanged(auth, current => setUser(current?.emailVerified ? current : null));
   }, []);
 
-  if (!auth || !db) {
-    return <p role="alert" className="p-8">DocuMind needs Firebase configuration before sign-in is available.</p>;
-  }
   // A session change discards files, results and pending state updates from the previous account.
   return <Workspace key={user?.uid ?? "signed-out"} currentUser={user} />;
 }

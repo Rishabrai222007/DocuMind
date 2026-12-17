@@ -6,18 +6,17 @@ import { initializeApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 import dotenv from "dotenv";
 import { createApi } from "./api";
+import { readConfig } from "./server-config";
 
-dotenv.config({ path: [".env.local", ".env"], quiet: true });
-const development = process.argv.includes("--dev");
-const projectId = process.env.VITE_FIREBASE_PROJECT_ID;
-const apiKey = process.env.GEMINI_API_KEY;
-if (!projectId || !apiKey) throw new Error("Set the Firebase project ID and server Gemini key before starting.");
+const development = process.argv.includes("--dev") && process.env.NODE_ENV !== "production";
+if (development) dotenv.config({ path: [".env.local", ".env"], quiet: true });
+const { geminiKey, firebaseWeb } = readConfig(process.env);
 if (!development && process.env.FIREBASE_AUTH_EMULATOR_HOST) {
   throw new Error("Firebase Auth emulator must be disabled in production.");
 }
 
-const auth = getAuth(initializeApp({ projectId }));
-const ai = new GoogleGenAI({ apiKey, httpOptions: { timeout: 60_000 } });
+const auth = getAuth(initializeApp({ projectId: firebaseWeb.projectId }));
+const ai = new GoogleGenAI({ apiKey: geminiKey, httpOptions: { timeout: 60_000 } });
 
 async function generate(request: GenerateContentParameters) {
   for (let attempt = 0; ; attempt++) {
@@ -35,7 +34,13 @@ app.disable("x-powered-by");
 app.use((_req, res, next) => {
   res.set("X-Content-Type-Options", "nosniff");
   res.set("Referrer-Policy", "no-referrer");
+  if (!development) {
+    res.set("Content-Security-Policy", "base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self' https://apis.google.com");
+  }
   next();
+});
+app.get("/api/firebase-config", (_req, res) => {
+  res.set("Cache-Control", "no-store").json(firebaseWeb);
 });
 app.use("/api", createApi(token => auth.verifyIdToken(token), generate));
 
@@ -44,12 +49,13 @@ if (development) {
   const vite = await createServer({ server: { middlewareMode: true }, appType: "spa" });
   app.use(vite.middlewares);
 } else {
-  const client = path.resolve("dist/client");
-  app.use(express.static(client));
-  app.get("*", (req, res) => {
-    if (path.extname(req.path) || req.path.includes("/.")) return res.sendStatus(404);
-    res.sendFile(path.join(client, "index.html"));
+  // Serve only the app entry point and Vite's hashed scripts and styles.
+  const client = path.resolve("dist");
+  app.get(["/", "/index.html"], (_req, res) => res.sendFile(path.join(client, "index.html")));
+  app.get(/^\/assets\/[\w-]+-[\w-]{8}\.(js|css)$/, (req, res) => {
+    res.sendFile(req.path.slice(1), { root: client });
   });
+  app.use((_req, res) => res.sendStatus(404));
 }
 
 const handleError: express.ErrorRequestHandler = (_error, _req, res, _next) => {

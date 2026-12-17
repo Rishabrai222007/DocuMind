@@ -3,9 +3,37 @@ import { once } from "node:events";
 import { test, type TestContext } from "node:test";
 import express from "express";
 import { createApi } from "../api";
+import { readConfig } from "../server-config";
 import { MAX_BYTES, MAX_FILES, MAX_QUESTION_LENGTH } from "../src/documentOptions";
 
 const endpoints = ["process-document", "extract-actions", "synthesize-book", "chat"];
+
+const settings = {
+  GEMINI_API_KEY: "test-only-private-value",
+  VITE_FIREBASE_PROJECT_ID: "demo-documind",
+  VITE_FIREBASE_APP_ID: "demo-app",
+  VITE_FIREBASE_AUTH_DOMAIN: "demo-documind.invalid",
+  VITE_FIREBASE_API_KEY: "test-only-web-value",
+};
+
+test("only Firebase web settings are public", () => {
+  const { firebaseWeb } = readConfig({ ...settings, VITE_EXTRA_SECRET: "private", SMTP_PASS: "private" });
+  assert.deepEqual(firebaseWeb, {
+    projectId: "demo-documind", appId: "demo-app", authDomain: "demo-documind.invalid",
+    apiKey: "test-only-web-value", databaseId: "(default)",
+  });
+});
+
+test("fails closed on missing settings, key reuse or pasted service credentials", () => {
+  for (const key of Object.keys(settings)) {
+    assert.throws(() => readConfig({ ...settings, [key]: "" }));
+  }
+  for (const key of [...Object.keys(settings), "VITE_FIREBASE_DATABASE_ID"]) {
+    if (key === "GEMINI_API_KEY") continue;
+    assert.throws(() => readConfig({ ...settings, [key]: settings.GEMINI_API_KEY }), /Unsafe/);
+  }
+  assert.throws(() => readConfig({ ...settings, VITE_FIREBASE_API_KEY: '{"type":"service_account"}' }), /Unsafe/);
+});
 
 function documents(contents = "%PDF-1.7\n", type = "application/pdf") {
   const data = new FormData();
